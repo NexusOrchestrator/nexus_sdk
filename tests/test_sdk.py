@@ -58,6 +58,48 @@ class SDKTests(unittest.TestCase):
             self.assertTrue((project / 'dist' / 'my-bot-1.2.3.zip').is_file())
             self.assertIn('version = "1.2.3"', (project / 'nexus.toml').read_text())
 
+    def test_dependency_policy_warns_on_unapproved_packages_without_blocking_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / 'my-bot'
+            self.cli('init', project)
+            (project / 'nexus.toml').write_text(
+                (project / 'nexus.toml').read_text() + '\n[dependency_policy]\napproved = ["nexus_sdk"]\n',
+                encoding='utf-8',
+            )
+            (project / 'requirements.txt').write_text(
+                f'nexus-sdk @ https://github.com/NexusOrchestrator/nexus_sdk/archive/refs/tags/v{SDK_VERSION}.zip\n'
+                'Requests==2.32.0\n',
+                encoding='utf-8',
+            )
+
+            validation = self.cli('--json', 'validate', cwd=project)
+            self.assertEqual(validation.returncode, 0)
+            report = json.loads(validation.stdout)
+            self.assertTrue(any('requests' in warning for warning in report['warnings']))
+            self.assertEqual(self.cli('validate', '--strict', cwd=project).returncode, 1)
+
+            packaged = self.cli('package', cwd=project)
+            self.assertEqual(packaged.returncode, 0, packaged.stderr)
+            self.assertIn('requests', packaged.stderr)
+            self.assertEqual(json.loads(packaged.stdout)['version'], '1.0.0')
+
+    def test_dependency_policy_accepts_normalized_approved_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / 'my-bot'
+            self.cli('init', project)
+            (project / 'nexus.toml').write_text(
+                (project / 'nexus.toml').read_text() + '\n[dependency_policy]\napproved = ["nexus_sdk", "requests"]\n',
+                encoding='utf-8',
+            )
+            (project / 'requirements.txt').write_text(
+                f'nexus-sdk @ https://github.com/NexusOrchestrator/nexus_sdk/archive/refs/tags/v{SDK_VERSION}.zip\n'
+                'Requests==2.32.0\n',
+                encoding='utf-8',
+            )
+
+            report = json.loads(self.cli('--json', 'validate', cwd=project).stdout)
+            self.assertFalse(any('lista aprovada' in warning for warning in report['warnings']))
+
     def test_venv_ensures_sdk_requirement_without_removing_bot_dependencies(self):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory) / 'my-bot'
