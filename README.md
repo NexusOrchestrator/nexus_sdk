@@ -15,7 +15,7 @@ python -m pip install git+https://github.com/NexusOrchestrator/nexus_sdk.git
 Para fixar uma versão específica:
 
 ```bash
-python -m pip install git+https://github.com/NexusOrchestrator/nexus_sdk.git@v0.4.21
+python -m pip install git+https://github.com/NexusOrchestrator/nexus_sdk.git@v0.4.25
 ```
 
 Para desenvolvimento local dentro do monorepo:
@@ -29,7 +29,7 @@ python -m pip install -e ./apps/sdk
 O SDK principal não instala bibliotecas de navegador, planilhas nem componentes Windows. No `requirements.txt` do bot, adicione os extras necessários à linha do SDK, por exemplo:
 
 ```text
-nexus-sdk[web,excel,email] @ https://github.com/NexusOrchestrator/nexus_sdk/archive/refs/tags/v0.4.21.zip
+nexus-sdk[web,excel,email] @ https://github.com/NexusOrchestrator/nexus_sdk/archive/refs/tags/v0.4.25.zip
 ```
 
 Para desenvolvimento no monorepo: `python -m pip install -e './apps/sdk[web,excel,email]'`.
@@ -247,6 +247,17 @@ credentials = []
 python = "3.12"
 sdk_min = "0.4.0"
 ```
+
+### Política de dependências
+
+Opcionalmente, declare os nomes de pacotes revisados em `[dependency_policy].approved`. `nexus validate` inclui um aviso para cada dependência fora da lista, normalizando maiúsculas e separadores (`-`, `_` e `.`). O aviso também aparece em `stderr` ao empacotar; `nexus package` não bloqueia a geração do pacote. A opção `nexus validate --strict` retorna código diferente de zero quando houver qualquer aviso.
+
+```toml
+[dependency_policy]
+approved = ["nexus-sdk", "requests", "playwright"]
+```
+
+Mantenha a lista alinhada à política de revisão da sua equipe. A validação é um alerta local, não uma análise de segurança nem uma garantia de que os pacotes listados são confiáveis.
 
 ## Comandos disponíveis
 

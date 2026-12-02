@@ -227,7 +227,9 @@ def package_project(args):
     root = args.project.resolve()
     if args.version:
         update_project_version(root, validate_version(args.version))
-    validate_project(root, check_environment=False)
+    report = validate_project(root, check_environment=False)
+    for warning in report['warnings']:
+        print(f'Aviso: {warning}', file=sys.stderr)
     script = entrypoint(args.project)
     config = load_project_config(root)
     name = safe_zip_name(config.get('name', root.name))

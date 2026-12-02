@@ -71,6 +71,21 @@ def validate_project(project, *, check_environment=True, credentials=None, queue
         if queues is not None and (queues.get(direction) or {}).get('name') != name:
             raise ConfigurationError(f'Fila {direction} não corresponde ao vínculo requerido: {name}')
     warnings = []
+    dependency_policy = config.get('dependency_policy')
+    if dependency_policy is not None and not isinstance(dependency_policy, dict):
+        raise ConfigurationError('dependency_policy deve ser uma tabela TOML.')
+    approved_configured = dependency_policy is not None
+    approved_dependencies = dependency_policy.get('approved', []) if approved_configured else []
+    if not isinstance(approved_dependencies, list) or any(
+        not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', name)
+        for name in approved_dependencies
+    ):
+        raise ConfigurationError('dependency_policy.approved deve ser uma lista de nomes de pacotes.')
+    def normalize_name(name):
+        return re.sub(r'[-_.]+', '-', name).lower()
+
+    approved_dependencies = {normalize_name(name) for name in approved_dependencies}
+    unapproved_dependencies = set()
     requirements = root / 'requirements.txt'
     visited = set()
     def check_requirements(path):
@@ -88,12 +103,23 @@ def validate_project(project, *, check_environment=True, credentials=None, queue
                 continue
             if line.startswith('-r '):
                 check_requirements(path.parent / line[3:].strip())
-            elif re.match(r'^[A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_, -]+\])?\s*@\s*https://github\.com/.+/archive/refs/tags/[^/\s]+\.zip(?:\s*#.*)?$', line):
                 continue
+            elif re.match(r'^[A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_, -]+\])?\s*@\s*https://github\.com/.+/archive/refs/tags/[^/\s]+\.zip(?:\s*#.*)?$', line):
+                dependency_name = re.match(r'^([A-Za-z0-9][A-Za-z0-9._-]*)', line).group(1)
             elif '==' not in line or line.startswith(('-', '.', '/')):
                 warnings.append('Dependência sem versão exata ou opção especial; revisão necessária em requirements.txt.')
+                dependency_match = re.match(r'^([A-Za-z0-9][A-Za-z0-9._-]*)', line)
+                dependency_name = dependency_match.group(1) if dependency_match else None
+            else:
+                dependency_match = re.match(r'^([A-Za-z0-9][A-Za-z0-9._-]*)', line)
+                dependency_name = dependency_match.group(1) if dependency_match else None
+            if approved_configured and dependency_name and normalize_name(dependency_name) not in approved_dependencies:
+                unapproved_dependencies.add(normalize_name(dependency_name))
     if requirements.exists():
         check_requirements(requirements)
+    if unapproved_dependencies:
+        names = ', '.join(sorted(unapproved_dependencies))
+        warnings.append(f'Dependências fora da lista aprovada: {names}. Revise [dependency_policy].approved.')
     if not runtime:
         warnings.append('Projeto não declara compatibilidade em [runtime].')
     return {'name': config.get('name', root.name), 'entrypoint': script.relative_to(root).as_posix(),
