@@ -4,15 +4,20 @@ import json
 import logging
 import os
 from pathlib import Path
+import sys
 import tempfile
+import traceback
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
+from contextvars import ContextVar
 from dataclasses import dataclass, field, is_dataclass, asdict
 from .errors import RobotError, BusinessError, ConfigurationError, ValidationError, TransientError
+from .lifecycle import BASE_METHODS, TRANSACTION_METHODS
 from .queues import Queues, MAX_PUBLICATION_BYTES
 from .models import Model
 
 LIMIT = 32768
+event_sink = ContextVar("nexus_event_sink", default=None)
 
 
 def secret_values(value):
@@ -20,7 +25,13 @@ def secret_values(value):
         return [item for child in value.values() for item in secret_values(child)]
     if isinstance(value, list):
         return [item for child in value for item in secret_values(child)]
-    return [value] if isinstance(value, str) and len(value) >= 4 else []
+    return [value] if isinstance(value, str) and value else []
+
+
+def redact(message, values):
+    for value in values:
+        message = message.replace(value, '***')
+    return message
 
 
 class SecretFilter(logging.Filter):
@@ -29,15 +40,11 @@ class SecretFilter(logging.Filter):
         self.values = sorted(secret_values(secrets), key=len, reverse=True)
 
     def filter(self, record):
-        message = record.getMessage()
-        for value in self.values:
-            message = message.replace(value, '***')
-        record.msg, record.args = message, ()
+        record.msg, record.args = redact(record.getMessage(), self.values), ()
         if record.exc_info:
             record.exc_text = logging.Formatter().formatException(record.exc_info)
         if record.exc_text:
-            for value in self.values:
-                record.exc_text = record.exc_text.replace(value, '***')
+            record.exc_text = redact(record.exc_text, self.values)
         return True
 
 
@@ -48,9 +55,14 @@ class ContextLogger(logging.LoggerAdapter):
 
     def log(self, level, msg, *args, **kwargs):
         message = str(msg) % args if args else str(msg)
-        for value in self.values:
-            message = message.replace(value, '***')
-        super().log(level, message, **kwargs)
+        if self.values and kwargs.get('exc_info'):
+            info = kwargs.pop('exc_info')
+            if isinstance(info, BaseException):
+                info = (type(info), info, info.__traceback__)
+            if not isinstance(info, tuple):
+                info = sys.exc_info()
+            message += '\n' + ''.join(traceback.format_exception(*info))
+        super().log(level, redact(message, self.values), **kwargs)
 
 
 def encode_object(value, limit=LIMIT):
@@ -100,6 +112,24 @@ class Context:
     queues: Queues = field(default_factory=Queues, repr=False)
     params: Model | None = field(default=None, init=False, repr=False)
     _write_result: bool = field(default=True, repr=False)
+
+    _resources: ExitStack | None = field(default=None, init=False, repr=False)
+
+    def use(self, resource):
+        """Enter a context manager and release it after teardown, in reverse order."""
+        if self._resources is None:
+            raise ConfigurationError('ctx.use exige uma execução ativa.')
+        return self._resources.enter_context(resource)
+
+    def _event(self, name, status, started):
+        if sink := event_sink.get():
+            sink({
+                'event': 'step',
+                'execution_id': self.execution_id,
+                'name': redact(name, self.log.values),
+                'status': status,
+                'duration_ms': round((time.monotonic() - started) * 1000, 2),
+            })
 
     def __post_init__(self):
         encode_object(self.inputs)
@@ -155,14 +185,17 @@ class Context:
         if not isinstance(name, str) or not name.strip() or len(name) > 120:
             raise RobotError('Nome da etapa deve conter entre 1 e 120 caracteres.')
         started = time.monotonic()
+        self._event(name, 'started', started)
         self.log.info('Etapa iniciada: %s', name)
         try:
             yield
         except BaseException:
             # Exception text may contain secrets; the runtime handles the error contract.
+            self._event(name, 'failed', started)
             self.log.error('Etapa falhou: %s (%.3fs)', name, time.monotonic() - started)
             raise
         else:
+            self._event(name, 'completed', started)
             self.log.info('Etapa concluída: %s (%.3fs)', name, time.monotonic() - started)
 
     @classmethod
@@ -182,14 +215,34 @@ class Robot:
             raise TypeError('Esta versão do SDK suporta funções síncronas.')
         functools.update_wrapper(self, function)
         self.function = function
-        self.executed = False
-        self.result = None
+        self._result = ContextVar('robot_result', default=None)
+
+    @property
+    def result(self):
+        return self._result.get()
+
+    @property
+    def executed(self):
+        return self.result is not None
 
     def __call__(self, ctx=None):
-        self.executed, self.result = False, None
+        self._result.set(None)
         context = ctx if ctx is not None else Context.from_environment()
-        result = self.function(context)
-        encode_object(result)
+        previous = context._resources
+        resources = context._resources = ExitStack()
+        try:
+            result = self.function(context)
+            encode_object(result)
+        except BaseException as error:
+            try:
+                resources.__exit__(type(error), error, error.__traceback__)
+            except BaseException:
+                context.log.error('Falha ao liberar recursos; preservando o erro original.')
+            raise
+        else:
+            resources.close()
+        finally:
+            context._resources = previous
         publications = context.queues.publications
         if publications and context._write_result:
             queue_target = os.environ.get('NEXUS_QUEUE_OUTPUT_FILE')
@@ -199,8 +252,7 @@ class Robot:
         target = os.environ.get('NEXUS_RESULT_FILE') if context._write_result else None
         if target:
             write_object(target, result)
-        self.result = result
-        self.executed = True
+        self._result.set(result)
         return result
 
 
@@ -219,16 +271,22 @@ class Automation:
     def teardown(self, ctx):
         pass
 
+    def _validate_result(self, result):
+        if self.output_model:
+            result = self.output_model.parse(result, path='result').to_dict()
+        elif is_dataclass(result):
+            result = asdict(result)
+        encode_object(result)
+        return result
+
+    def _process(self, ctx):
+        return self._validate_result(self.run(ctx))
+
     def _execute(self, ctx):
         try:
             with ctx.step('Preparação'):
                 self.setup(ctx)
-            result = self.run(ctx)
-            if self.output_model:
-                result = self.output_model.parse(result, path='result').to_dict()
-            elif is_dataclass(result):
-                result = asdict(result)
-            encode_object(result)
+            result = self._process(ctx)
         except BaseException:
             try:
                 with ctx.step('Finalização'):
@@ -242,12 +300,55 @@ class Automation:
             return result
 
 
+class TransactionalAutomation(Automation):
+    """Process one delivery. Only the orchestrator acknowledges or retries it."""
+
+    def get_transaction(self, ctx):
+        return ctx.queues.consume()
+
+    def process_transaction(self, ctx, transaction):
+        raise NotImplementedError('Implemente process_transaction(ctx, transaction).')
+
+    def on_success(self, ctx, transaction, result):
+        pass
+
+    def on_business_error(self, ctx, transaction, error):
+        pass
+
+    def on_system_error(self, ctx, transaction, error):
+        pass
+
+    def _process(self, ctx):
+        transaction = None
+        try:
+            with ctx.step('Obter transação'):
+                transaction = self.get_transaction(ctx)
+            if transaction is None:
+                return {}
+            with ctx.step('Processar transação'):
+                result = self._validate_result(self.process_transaction(ctx, transaction))
+            self.on_success(ctx, transaction, result)
+            return result
+        except Exception as error:
+            hook = self.on_business_error if isinstance(error, BusinessError) else self.on_system_error
+            try:
+                hook(ctx, transaction, error)
+            except Exception:
+                ctx.log.error('Falha no tratamento da transação; preservando o erro original.')
+            raise
+
+
 def robot(function):
     """Decorate a synchronous function or an Automation class; classes are fresh per run."""
     if inspect.isclass(function):
         if not issubclass(function, Automation):
             raise TypeError('Classes @robot devem herdar de Automation.')
-        if any(inspect.iscoroutinefunction(getattr(function, method)) for method in ('setup', 'run', 'teardown')):
+        methods = BASE_METHODS
+        if issubclass(function, TransactionalAutomation):
+            methods = methods | TRANSACTION_METHODS
+            if function.process_transaction is TransactionalAutomation.process_transaction:
+                raise TypeError('Implemente process_transaction(ctx, transaction).')
+        if any(inspect.iscoroutinefunction(getattr(function, method, None)) for method in methods):
             raise TypeError('Os métodos da automação devem ser síncronos.')
 
         @functools.wraps(function, updated=())

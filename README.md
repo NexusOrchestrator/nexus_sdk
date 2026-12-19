@@ -12,10 +12,10 @@ Para usar sempre a versão mais recente publicada no GitHub:
 python -m pip install git+https://github.com/NexusOrchestrator/nexus_sdk.git
 ```
 
-Para fixar uma versão específica:
+Depois que a tag `v0.5.0` estiver publicada, use o comando abaixo. Até lá, instale a partir do código local e use esse ambiente para testar os templates. O comando `nexus venv` e o `requirements.txt` gerado dependem da tag pública.
 
 ```bash
-python -m pip install git+https://github.com/NexusOrchestrator/nexus_sdk.git@v0.4.25
+python -m pip install git+https://github.com/NexusOrchestrator/nexus_sdk.git@v0.5.0
 ```
 
 Para desenvolvimento local dentro do monorepo:
@@ -29,7 +29,7 @@ python -m pip install -e ./apps/sdk
 O SDK principal não instala bibliotecas de navegador, planilhas nem componentes Windows. No `requirements.txt` do bot, adicione os extras necessários à linha do SDK, por exemplo:
 
 ```text
-nexus-sdk[web,excel,email] @ https://github.com/NexusOrchestrator/nexus_sdk/archive/refs/tags/v0.4.25.zip
+nexus-sdk[web,excel,email] @ https://github.com/NexusOrchestrator/nexus_sdk/archive/refs/tags/v0.5.0.zip
 ```
 
 Para desenvolvimento no monorepo: `python -m pip install -e './apps/sdk[web,excel,email]'`.
@@ -108,6 +108,69 @@ meu-bot/
 ```
 
 O `requirements.txt` gerado fixa o SDK por tag pública do GitHub. Isso garante que o Agent instale a mesma versão do SDK quando executar o pacote em produção.
+
+## Automações transacionais
+
+Escolha o modelo pelo tipo de tarefa.
+
+| Comando | Uso |
+| --- | --- |
+| `nexus init simples` | Execução com entrada e saída tipadas. Também aceita `--template simple`. |
+| `nexus init pedidos --template transactional` | Uma mensagem da fila `entrada` por execução. |
+| `nexus init consulta --template web` | Chromium com Playwright. Instale o extra `web` e rode `python -m playwright install chromium`. |
+| `nexus init erp --template sap` | Consulta uma sessão aberta no SAP GUI para Windows com Scripting habilitado. |
+
+Para testar a fila com a mensagem fictícia do projeto gerado, use os comandos abaixo no ambiente com o SDK instalado.
+
+```bash
+cd pedidos
+python -m unittest discover -s tests
+nexus validate --strict
+nexus run --fixtures fixtures.json
+```
+
+O resultado esperado é `{"processed": 1, "id": "m1"}`. Em produção, vincule a fila `entrada` no Nexus. Para adaptar o bot, substitua o conteúdo de `bot.py` e adicione um campo `pedido` ao `payload` da mensagem de teste.
+
+```python
+from nexus_sdk import BusinessError, TransactionalAutomation, robot
+
+
+@robot
+class Pedidos(TransactionalAutomation):
+    def process_transaction(self, ctx, transaction):
+        pedido = transaction.payload.get("pedido")
+        if not pedido:
+            raise BusinessError("Pedido ausente")
+        return {"pedido": pedido}
+
+    def on_success(self, ctx, transaction, result):
+        ctx.log.info("Pedido processado")
+
+    def on_business_error(self, ctx, transaction, error):
+        ctx.log.warning("Pedido rejeitado")
+
+    def on_system_error(self, ctx, transaction, error):
+        ctx.log.error("Falha técnica no processamento")
+```
+
+- Após `setup`, o método `get_transaction(ctx)` chama `ctx.queues.consume()` uma vez. Se retornar `None`, o bot finaliza com `{}` e pula o processamento, o contrato de saída e os hooks da transação.
+- `on_success` recebe o resultado validado antes de `teardown` e da gravação. A confirmação da mensagem e o reprocessamento cabem ao orquestrador.
+- Falhas na obtenção, no processamento, na validação da saída ou em `on_success` chamam `on_business_error` para `BusinessError` e subclasses, incluindo `ValidationError`. As demais exceções chamam `on_system_error`. Se a obtenção falhar, `transaction` será `None`. O framework propaga a exceção original mesmo se o hook falhar.
+- `setup` e `teardown` pertencem ao ciclo da automação e ficam fora dos hooks da transação. Os métodos do framework são síncronos.
+
+## Recursos, relatórios e evidências
+
+Use `ctx.use(recurso)` com gerenciadores de contexto Python, por exemplo `self.browser = ctx.use(Browser())` em `setup`. O SDK libera os recursos em ordem inversa após `teardown`, inclusive em falhas. O `Browser` tenta capturar até três páginas ao receber uma exceção. Use `Browser(capture_failure_screenshot=False)` se as telas contiverem dados sensíveis.
+
+Cada processo iniciado por `nexus run` recebe uma pasta `artifacts/run-*/`. O terminal informa o caminho em stderr. O resultado JSON continua em stdout.
+
+- `files/` recebe as capturas e os arquivos criados com `ctx.artifact_path("nome.txt")`.
+- `report.json` registra estado, duração, até 2.000 eventos e, em caso de erro tratado pelo runtime, código, tipo e localização da falha. `events_truncated` indica se o limite foi atingido.
+- No agente, cada etapa emite linhas JSON no fluxo de logs com `execution_id`, `name`, `status` e `duration_ms`. Os estados possíveis são `started`, `completed` e `failed`.
+
+O SDK mascara os valores textuais das credenciais conhecidas em logs do framework e no traceback de `--debug`. Evite dados sensíveis em nomes de etapas, `print`, entradas, resultados e arquivos. A máscara não protege capturas de tela nem valores transformados. Revise os arquivos antes de compartilhá-los.
+
+`nexus package` e `nexus publish` excluem `fixtures.json` e `artifacts/`. Em projetos existentes, adicione ambos ao `.gitignore`. Para fixtures com nomes personalizados, use o sufixo `.local.json` ou mantenha os arquivos fora do projeto.
 
 ## Ambiente virtual
 

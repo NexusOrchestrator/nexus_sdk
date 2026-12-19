@@ -5,7 +5,9 @@ import uuid
 import urllib.error
 import urllib.request
 from .errors import RobotError
-SDK_USER_AGENT = 'NexusOrch-SDK/0.4.25'
+from . import __version__
+
+SDK_USER_AGENT = f'NexusOrch-SDK/{__version__}'
 
 
 def api_request(base_url, method, path, token=None, payload=None, headers=None, timeout=30):
