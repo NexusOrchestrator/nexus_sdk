@@ -37,7 +37,6 @@ Depois execute `nexus venv --install-requirements` no projeto. O Agent instala a
 
 | Extra | Import principal | Ambiente |
 |---|---|---|
-| `web` | `from nexus_sdk.web import Browser` | Windows, Linux, macOS; Playwright |
 | `web` | `from nexus_sdk.web import Browser` | Windows, Linux, macOS; Playwright; localizadores `role`, `label`, `text`, `test_id`, `css` e `xpath` |
 | `excel` | `from nexus_sdk.excel import Spreadsheet` | `.xlsx` e `.xlsm`; openpyxl |
 | `email` | `from nexus_sdk.email import send_mail, read_mail` | SMTP/IMAP sobre TLS; biblioteca padrão |
@@ -163,7 +162,7 @@ class MeuBot(Automation):
 
     def run(self, ctx: Context):
         data = ctx.params
-        ctx.log(f"Olá, {data.nome}")
+        ctx.log.info(f"Olá, {data.nome}")
         return {"mensagem": f"Processado para {data.nome}"}
 ```
 
@@ -268,6 +267,7 @@ nexus init meu-bot                              # cria a estrutura inicial do pr
 nexus venv                                       # cria o ambiente virtual (--install-requirements para libs extras)
 nexus validate --strict                          # valida nexus.toml e o entrypoint antes de publicar
 nexus doctor                                     # diagnostica ambiente local, projeto e autenticação
+nexus inspect                                    # mostra os dados do projeto para cadastrar uma versão
 nexus bump --part minor                          # incrementa a versão em nexus.toml (major/minor/patch)
 nexus run --inputs inputs.json                   # executa o bot localmente
 nexus package --version 1.0.0                    # gera dist/meu-bot-1.0.0.zip
