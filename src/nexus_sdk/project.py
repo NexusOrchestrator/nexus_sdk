@@ -6,6 +6,7 @@ import re
 import sys
 import tomllib
 from .errors import ConfigurationError
+from .lifecycle import BASE_METHODS, TRANSACTION_METHODS
 
 
 def version(value):
@@ -37,6 +38,17 @@ def validate_project(project, *, check_environment=True, credentials=None, queue
         raise ConfigurationError('Declare apenas uma função ou classe @robot no entrypoint.')
     if isinstance(bots[0], ast.AsyncFunctionDef):
         raise ConfigurationError('O framework suporta bots síncronos.')
+    if isinstance(bots[0], ast.ClassDef):
+        bases = {getattr(base, 'id', getattr(base, 'attr', '')) for base in bots[0].bases}
+        methods = BASE_METHODS if bases == {'Automation'} else BASE_METHODS | TRANSACTION_METHODS
+        for method in bots[0].body:
+            if isinstance(method, ast.AsyncFunctionDef) and method.name in methods:
+                raise ConfigurationError(f'O método {method.name} deve ser síncrono.')
+        if bases == {'TransactionalAutomation'} and not any(
+            isinstance(method, ast.FunctionDef) and method.name == 'process_transaction'
+            for method in bots[0].body
+        ):
+            raise ConfigurationError('Implemente process_transaction(ctx, transaction).')
     runtime = config.get('runtime', {})
     if not isinstance(runtime, dict):
         raise ConfigurationError('runtime deve ser uma tabela TOML.')

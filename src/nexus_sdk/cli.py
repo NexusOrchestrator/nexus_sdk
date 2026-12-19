@@ -11,48 +11,14 @@ import sys
 import tempfile
 import tomllib
 import zipfile
-from . import __version__
-from .core import RobotError, read_object, write_object
+from .core import RobotError
+from .local import entrypoint, run_local
 from .project import validate_project
 from .credentials import save_credentials, load_credentials, clear_credentials, set_default_environment, list_profiles, use_profile
 from .http import api_request, api_upload, api_download
-# The scaffold must always follow the installed SDK package version. Never keep
-# a second manually maintained SDK version here.
-SDK_VERSION = __version__
-SDK_RUNTIME_MIN = '0.4.0'
-SDK_REQUIREMENT = f'nexus-sdk @ https://github.com/NexusOrchestrator/nexus_sdk/archive/refs/tags/v{SDK_VERSION}.zip'
-SDK_GITIGNORE = '.venv/\n__pycache__/\nresult.json\n.env\n*.local.json\nfixtures.json\ndist/\n'
+from .scaffold import SDK_REQUIREMENT, SDK_VERSION, TEMPLATES, init_project
+
 VERSION_PATTERN = re.compile(r'\d+\.\d+(?:\.\d+)?')
-
-BOT = '''from dataclasses import dataclass
-from nexus_sdk import Automation, Context, Model, RobotError, robot
-
-
-@dataclass
-class Entrada(Model):
-    name: str
-
-
-@dataclass
-class Saida(Model):
-    message: str
-    processed: int
-
-
-@robot
-class MeuBot(Automation):
-    input_model = Entrada
-    output_model = Saida
-
-    def run(self, ctx: Context):
-        with ctx.step("Processar entrada"):
-            nome = ctx.params.name
-            if not nome.strip():
-                raise RobotError("Informe um nome não vazio no parâmetro name.")
-            ctx.log.info("Iniciando automação")
-            return {"message": f"Olá, {nome}!", "processed": 1}
-'''
-
 
 
 def _format_cell(value):
@@ -96,40 +62,6 @@ def print_result(result, as_json=False):
             print(f'{key}: {_format_cell(value)}')
     else:
         print(result)
-
-
-def init_project(path):
-    # Never merge a scaffold into an existing directory or overwrite user code.
-    path.mkdir(parents=True, exist_ok=False)
-    (path / 'bot.py').write_text(BOT, encoding='utf-8')
-    (path / 'tests').mkdir()
-    (path / 'tests' / 'test_bot.py').write_text(
-        'import unittest\nfrom bot import MeuBot\nfrom nexus_sdk.testing import run_robot\n\n'
-        'class BotTests(unittest.TestCase):\n'
-        '    def test_processa_entrada(self):\n'
-        '        response = run_robot(MeuBot, inputs={"name": "Teste"})\n'
-        '        self.assertEqual(response.result["processed"], 1)\n', encoding='utf-8')
-    (path / 'nexus.toml').write_text('name = ' + json.dumps(path.resolve().name, ensure_ascii=False) + f'\nentrypoint = "bot.py"\nversion = "1.0.0"\ncredentials = []\n\n[runtime]\npython = "3.12"\nsdk_min = "{SDK_RUNTIME_MIN}"\n', encoding='utf-8')
-    (path / 'inputs.json').write_text('{"name": "Minha empresa"}\n', encoding='utf-8')
-    (path / 'fixtures.json').write_text(
-        json.dumps({'inputs': {'name': 'Minha empresa'}, 'environment': {}, 'credentials': {}, 'queues': {}}, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    (path / 'requirements.txt').write_text(f'{SDK_REQUIREMENT}\n# Adicione abaixo apenas as bibliotecas usadas pelo seu bot.\n', encoding='utf-8')
-    (path / '.gitignore').write_text(SDK_GITIGNORE, encoding='utf-8')
-    (path / 'README.md').write_text(f'# Framework Nexus\n\nExecute localmente:\n\n```sh\nnexus run --inputs inputs.json\n```\n\nCom credenciais/filas de teste:\n\n```sh\nnexus run --fixtures fixtures.json\n```\n\nEmpacote para publicar no Nexus:\n\n```sh\nnexus package\n```\n\nO `requirements.txt` já fixa o SDK na tag pública `{SDK_VERSION}`:\n\n```txt\n{SDK_REQUIREMENT}\n```\n\nAdicione suas dependências de automação abaixo dessa linha.\n', encoding='utf-8')
-    print(f'Projeto criado em {path.resolve()}\nEntre na pasta e execute: nexus run --inputs inputs.json')
-
-
-def entrypoint(path):
-    root = path.resolve()
-    with (root / 'nexus.toml').open('rb') as stream:
-        config = tomllib.load(stream)
-    value = config.get('entrypoint', 'bot.py')
-    if not isinstance(value, str):
-        raise RobotError('entrypoint deve ser um caminho de arquivo.')
-    script = (root / value).resolve()
-    if not script.is_relative_to(root) or script.suffix != '.py' or not script.is_file():
-        raise RobotError('entrypoint deve apontar para um arquivo Python dentro do projeto.')
-    return script
 
 
 def load_project_config(root: Path):
@@ -242,10 +174,10 @@ def package_project(args):
     else:
         ignored_output = None
     output.parent.mkdir(parents=True, exist_ok=True)
-    ignored = {'.git', '.venv', '__pycache__', '.pytest_cache', 'dist', '.env'}
+    ignored = {'.git', '.venv', '__pycache__', '.pytest_cache', 'dist', '.env', 'artifacts'}
     files = [path for path in root.rglob('*') if path.is_file()
-             and not any(part in ignored for part in path.relative_to(root).parts)
-             and path != ignored_output
+             and not any(part.casefold() in ignored for part in path.relative_to(root).parts)
+             and path != ignored_output and path.name.casefold() != 'fixtures.json'
              and not path.name.startswith('.env.') and not path.name.endswith('.local.json') and path.name != 'result.json']
     if any(path.is_symlink() or not path.resolve().is_relative_to(root) for path in files):
         raise RobotError('O pacote não pode conter links simbólicos.')
@@ -266,101 +198,6 @@ def package_project(args):
     print(json.dumps({'file': str(output), 'version': version, 'entrypoint': script.relative_to(root).as_posix(),
                       'checksum': hashlib.sha256(output.read_bytes()).hexdigest(),
                       'size_bytes': output.stat().st_size}, indent=2))
-
-
-def _default_playwright_browsers_path():
-    """Where `playwright install` puts browsers on the real HOME, so isolated runs can still find them."""
-    if 'PLAYWRIGHT_BROWSERS_PATH' in os.environ:
-        return os.environ['PLAYWRIGHT_BROWSERS_PATH']
-    if sys.platform == 'darwin':
-        return str(Path.home() / 'Library' / 'Caches' / 'ms-playwright')
-    if os.name == 'nt':
-        base = os.environ.get('LOCALAPPDATA', str(Path.home() / 'AppData' / 'Local'))
-        return str(Path(base) / 'ms-playwright')
-    return str(Path(os.environ.get('XDG_CACHE_HOME', str(Path.home() / '.cache'))) / 'ms-playwright')
-
-
-def _parse_dotenv(path):
-    """Minimal KEY=VALUE parser: no interpolation, no multiline values, '#' starts a comment."""
-    variables = {}
-    for line in path.read_text(encoding='utf-8').splitlines():
-        line = line.strip()
-        if not line or line.startswith('#') or '=' not in line:
-            continue
-        key, _, value = line.partition('=')
-        key = key.strip().removeprefix('export ').strip()
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
-            value = value[1:-1]
-        if key:
-            variables[key] = value
-    return variables
-
-
-def _flatten_fixture_queues(queues):
-    """fixtures.json nests message under input for readability; the runtime queue context keeps it flat."""
-    queues = dict(queues)
-    source = queues.get('input')
-    if isinstance(source, dict) and 'message' in source:
-        source = dict(source)
-        queues['message'] = source.pop('message')
-        queues['input'] = source
-    return queues
-
-
-def run_local(args):
-    script = entrypoint(args.project)
-    fixtures = read_object(args.fixtures, limit=512 * 1024) if args.fixtures else {}
-    for field in ('inputs', 'credentials', 'queues', 'environment'):
-        if not isinstance(fixtures.get(field, {}), dict):
-            raise RobotError(f'O campo {field} do fixture deve ser um objeto JSON.')
-    inputs = read_object(args.inputs) if args.inputs else fixtures.get('inputs', {})
-    validate_project(args.project, credentials=fixtures.get('credentials', {}), queues=fixtures.get('queues', {}))
-    if args.output and args.output.resolve() in {script, args.inputs.resolve() if args.inputs else script, (args.project / 'nexus.toml').resolve()}:
-        raise RobotError('O resultado não pode sobrescrever o código, parâmetros ou configuração.')
-    protected = {script, (args.project / 'nexus.toml').resolve()}
-    protected.update(value.resolve() for value in (args.inputs, args.fixtures) if value)
-    for output in (args.output, args.publications_output):
-        if output and (output.resolve() in protected or output.suffix.lower() != '.json'):
-            raise RobotError('Use um arquivo JSON de saída diferente dos arquivos de entrada/configuração.')
-    if args.output and args.publications_output and args.output.resolve() == args.publications_output.resolve():
-        raise RobotError('Resultado e publicações precisam de arquivos distintos.')
-    dotenv_path = args.project / '.env'
-    bot_environment = _parse_dotenv(dotenv_path) if dotenv_path.is_file() else {}
-    bot_environment.update({key: str(value) for key, value in fixtures.get('environment', {}).items()})
-    with tempfile.TemporaryDirectory(prefix='nexus-local-') as directory:
-        work = Path(directory)
-        source = work / 'inputs.json'
-        result_file = work / 'result.json'
-        secrets_file = work / 'secrets.json'
-        queue_file = work / 'queues.json'
-        write_object(source, inputs)
-        write_object(secrets_file, fixtures.get('credentials', {}), limit=256 * 1024)
-        write_object(queue_file, _flatten_fixture_queues(fixtures.get('queues', {})))
-        environment = {key: os.environ[key] for key in ('PATH', 'SYSTEMROOT', 'WINDIR', 'LANG') if key in os.environ}
-        environment.update(bot_environment)
-        environment.update(HOME=str(work), TMPDIR=str(work), TEMP=str(work), TMP=str(work),
-                           PLAYWRIGHT_BROWSERS_PATH=_default_playwright_browsers_path(),
-                           NEXUS_INPUT_FILE=str(source), NEXUS_RESULT_FILE=str(result_file), NEXUS_EXECUTION_ID='local',
-                           NEXUS_SECRETS_FILE=str(secrets_file), NEXUS_QUEUE_CONTEXT_FILE=str(queue_file),
-                           NEXUS_QUEUE_OUTPUT_FILE=str(work / 'publications.json'))
-        command = [sys.executable, '-I', '-m', 'nexus_sdk.runtime', '--script', str(script),
-                   '--project-root', str(args.project.resolve())]
-        if args.debug:
-            command.append('--debug')
-        result = subprocess.run(command,
-                                cwd=args.project.resolve(), env=environment)
-        if result.returncode:
-            return result.returncode
-        output = read_object(result_file)
-        if args.output:
-            write_object(args.output, output)
-        if args.publications_output:
-            publications = work / 'publications.json'
-            value = read_object(publications, limit=257 * 1024) if publications.exists() else {'publications': []}
-            write_object(args.publications_output, value, limit=257 * 1024)
-        print(json.dumps(output, ensure_ascii=False, indent=2))
-        return 0
 
 
 def perform_login(base_url, token, profile=None):
@@ -1099,6 +936,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest='command', required=True)
     init = sub.add_parser('init', help='Criar um projeto em uma nova pasta')
     init.add_argument('directory', type=Path)
+    init.add_argument('--template', choices=TEMPLATES, default='simple')
     venv = sub.add_parser('venv', help='Criar ambiente virtual do projeto e instalar dependências')
     venv.add_argument('--project', type=Path, default=Path('.'))
     venv.add_argument('--path', type=Path, help='Caminho do ambiente virtual; padrão: <projeto>/.venv')
@@ -1414,7 +1252,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == 'init':
-            init_project(args.directory)
+            init_project(args.directory, args.template)
         elif args.command == 'venv':
             create_virtualenv(args)
         elif args.command == 'run':
